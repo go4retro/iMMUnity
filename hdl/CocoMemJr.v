@@ -58,18 +58,18 @@ wire we_dat_h;
 
 wire flag_mmu_enabled;
 wire flag_crm_enabled;
-`ifdef BANKER
-wire [3:0]cfg_mem;
-wire [2:0]cfg_vdg;
-`endif
+wire flag_coco;
 wire dat_task_active; 						// 1 bit of task register for now.
 
 reg [20:13]address_out;
 reg [4:0]address_dat_out;
 reg [7:0]data_out;
 
+`ifdef TIMER
+`else
 assign _irq = 									1'bz;
 assign _firq = 								1'bz;
+`endif
 
 // fexx or ffxx
 assign ce_fxxx =                       (address_cpu[15:9] == 7'b1111111); 			
@@ -86,11 +86,6 @@ assign ce_init1 =                      ce_mmu_regs & (address_cpu[3:0] == 4'h1);
 assign ce_dat =                        ce_ffxx & (address_cpu[7:4] == 4'ha);
 //if CRM enabled, and ffex
 assign ce_crm =                        flag_crm_enabled & ce_fexx;
-
-`ifdef BANKER
-assign ce_ffcx = 								ce_ffxx & (address_cpu[7:4] == 4'hc);
-assign ce_ffdx = 								ce_ffxx & (address_cpu[7:4] == 4'hd);
-`endif
 
 /*
 	There's a nuance here. If we're using internal memory, the simple approach
@@ -113,23 +108,56 @@ assign ce_ffdx = 								ce_ffxx & (address_cpu[7:4] == 4'hd);
 	translated address is ffxx, read/write from internal memory.
  */
 
+/* If we're in the lowest 64kB, it's CoCo RAM */
 assign flag_cocoram =						(address_out[20:16] == 5'b0);
+
+assign flag_alt_vectors =              (address_cpu[7:5] == 3'b111 
+													 & !flag_coco
+													);
+													
+assign bank[0] = flag_coco;
+assign bank[1] = flag_coco;
+assign bank[2] = flag_coco;
+/*
+	We could qualify this  with flag_cocoram and then you could have
+	internal memory mapped at $e000-$ffff everywhere except the lowest
+	64kB, but then IO would be gone and vectors need to be pinned or else
+	every different mapping into bank 7 would need separate vectors.  It's
+	something to consider, but not yet.
+*/
+assign ce_io = 								(ce_ffxx & !flag_alt_vectors);
+
+// The first one below does not work, and the second seems too complex, but works.
+//assign ce_mem =               			!(ce_io | (flag_cocoram & !ce_ffxx));
+/*
+	if the memory address is either
+		not in the bottom 64kB
+		or
+		it is, and we're in bank 07 (cocoram & 15:13 = 111)
+		and we're in the top 256 bytes (12:8 = 11111)
+		and the CPU did not actually ask for IO (io)
+		(which is the case where top of memory is mapped somewhere else
+		 so we need to use some internal RAM for it)
+ */
 assign ce_mem =               			(!flag_cocoram
 													 | (flag_cocoram
    													 && (address_out[15:13] == 3'b111)
 														 && (address_cpu[12:8] == 5'b11111)
-														 && !ce_ffxx
+														 && !ce_io
 														)
 													);   // hole at bank 00-07 for main memory
 
 assign we_mem =                        e                    // top half of E
+													& !ba
                                        & !r_w_cpu           // write cycle
                                        & ce_mem;    			// anything but pages 0-7
 													
 
 assign we_dat_l =                      e                    // top half of E
+													& !ba
                                        & !r_w_cpu           // write cycle
                                        & ce_dat;  
+													
 assign we_dat_h = 							0;
 
 assign _we_dat_l =                     !we_dat_l;
@@ -149,24 +177,19 @@ assign r_w_brd =                       !(!ba & !r_w_cpu & !ce_mem) ;
 assign address_dat[14:0] =             address_dat_out;
 // we may need to set address_brd to ffff or something when mem is being read.
 assign address_brd[15:13] =            (!ba & (e | q) ? address_out[15:13] : 3'bz);
-//assign bank = 									address_out[18:16];
-assign bank = 									address_out[18:16];
+
 assign address_mem = 						{address_out, address_cpu[12:0]};
 
 register #(.WIDTH(1))                  reg_mmu(e, !_reset, !r_w_cpu & ce_init0, data_cpu[6], flag_mmu_enabled);
-register #(.WIDTH(1))                  reg_crm(e, !_reset, !r_w_cpu & ce_init0, data_cpu[3], flag_crm_enabled);
+register #(.WIDTH(1))       				reg_crm(e, !_reset, !r_w_cpu & ce_init0, data_cpu[3], flag_crm_enabled);
+register #(.WIDTH(1), .RESET(1))       reg_mode(e, !_reset, !r_w_cpu & ce_init0, data_cpu[7], flag_coco);
 register #(.WIDTH(1))                  reg_dat_task_lo(e, !_reset, !r_w_cpu & ce_init1, data_cpu[0], dat_task_active);
-
-`ifdef BANKER
-register #(.WIDTH(4))                  reg_FFCX(!e, !_reset, r_w_cpu & ce_ffcx, address_cpu[3:0], cfg_mem);
-register #(.WIDTH(3))                  reg_FFDX(!e, !_reset, r_w_cpu & ce_ffdx, address_cpu[2:0], cfg_vdg);
-`endif
 
 // data for CPU
 always @(*)
 begin
    if(ce_init0)                                 // if accessing mmu register init0
-      data_out = {0,flag_mmu_enabled,2'b0,flag_crm_enabled,3'b0};
+      data_out = {flag_coco,flag_mmu_enabled,2'b0,flag_crm_enabled,3'b0};
    else if(ce_init1)           						// read active task low bits
       data_out = {7'b0, dat_task_active}; 
    //else if(ce_task_hi)         						// read active task high bits
@@ -191,7 +214,7 @@ end
 // Address for MEM (internal or otherwise)
 
 /*
-	If the MMU is off, use the Banker Board 512kB configs to set bank
+	If the MMU is off, force upper address bits to 0
 	If the MMU is on, use the task register to select a page of bank
 	settings and then use the upper 3 bits of the address to select the bank
 	of RAM for access.
@@ -211,31 +234,9 @@ end
 
 always @(*)
 begin
-	if(!flag_mmu_enabled) // Banker Board config
+	if(!flag_mmu_enabled)
 	begin
-`ifdef BANKER	
-		if(e)
-		begin
-			if(address_cpu[15])
-			begin
-				address_out[20:13] = {2'b0, cfg_mem[2:0], address_cpu[15:13]};
-			end
-			else if(cfg_mem[3]) // lock high bank to 0
-			begin
-				address_out[20:13] = {5'b0, address_cpu[15:13]};
-			end
-		   else
-			begin
-				address_out[20:13] = { 2'b0, cfg_mem[2:0], address_cpu[15:13]};
-			end
-		end
-		else // VDG
-		begin
-			address_out[20:13] = { 2'b0, cfg_vdg[2:0], address_cpu[15:13]};
-		end
-`else
-	address_out[20:13] = {5'b0, address_cpu[15:13]};
-`endif
+		address_out[20:13] = {5'b0, address_cpu[15:13]};
 	end
 	else // MMU enabled
 	begin
@@ -245,5 +246,70 @@ begin
 			address_out[20:13] = {data_dat[7:6], !data_dat[5], !data_dat[4], !data_dat[3], data_dat[2:0]};  // invert bits 3,4,5
 	end
 end
+
+`define TIMER
+`ifdef TIMER
+wire irq_enabled;
+wire firq_enabled;
+wire flag_fast;
+wire flag_src_fast;
+wire [11:0]timer_val;
+
+reg [8:0]scaler;
+reg [7:0]scaler2;
+reg [11:0]timer;
+
+assign ce_timer_irq =						ce_mmu_regs & (address_cpu[3:0] == 4'h2);
+assign ce_timer_firq =						ce_mmu_regs & (address_cpu[3:0] == 4'h3);
+assign ce_timer_hi =							ce_mmu_regs & (address_cpu[3:0] == 4'h4);
+assign ce_timer_lo =							ce_mmu_regs & (address_cpu[3:0] == 4'h5);
+assign ce_flag =								ce_ffxx & (address_cpu[7:1] == 7'b1101011);  // $ffd6/7
+assign ce_flag_slow =						ce_flag & !address_cpu[0];
+assign ce_flag_fast =						ce_flag & address_cpu[0];
+
+assign clk_src = 								(flag_src_fast ? (scaler == 0) : (scaler2 == 0));
+assign timer_zero = 							(timer == 0);
+
+always @(posedge clk_src)
+begin
+	if(!_reset)
+		timer <= 0;
+	else if((!r_w_cpu & ce_timer_hi) | timer_zero)
+	begin
+		timer <= timer_val;
+	end
+end
+
+assign _irq = 									(timer_zero & irq_enabled ? 0 : 1'bz);
+assign _firq = 								(timer_zero & firq_enabled ? 0 : 1'bz);
+
+register #(.WIDTH(1))                  reg_timer_sel(e, !_reset, !r_w_cpu & ce_init0, data_cpu[5], flag_src_fast);
+register #(.WIDTH(1))                  reg_timer_irq(e, !_reset, !r_w_cpu & ce_timer_irq, data_cpu[5], irq_enabled);
+register #(.WIDTH(1))                  reg_timer_firq(e, !_reset, !r_w_cpu & ce_timer_firq, data_cpu[5], firq_enabled);
+register #(.WIDTH(4))                  reg_timer_hi(e, !_reset, !r_w_cpu & ce_timer_hi, data_cpu[3:0], timer_val[11:8]);
+register #(.WIDTH(8))                  reg_timer_lo(e, !_reset, !r_w_cpu & ce_timer_lo, data_cpu, timer_val[7:0]);
+register #(.WIDTH(1))                  reg_cpu_speed(e, !_reset | (!r_w_cpu & ce_flag_slow), !r_w_cpu & ce_flag_fast, data_cpu[5], flag_fast);
+
+
+always @(posedge e)
+begin
+	scaler <= scaler + 1;
+	if((flag_fast & (scaler == 500)) | !flag_fast & (scaler == 250))
+	begin
+		scaler <= 0;
+	end
+end
+
+assign clk2 = (scaler == 0);
+
+always @(posedge clk2)
+begin
+	scaler2 <= scaler2 + 1;
+	if(scaler == 228)
+	begin
+		scaler2 <= 0;
+	end
+end
+`endif
 
 endmodule
